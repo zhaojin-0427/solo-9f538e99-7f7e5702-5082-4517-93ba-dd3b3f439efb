@@ -15,12 +15,24 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import urllib.error
 import urllib.request
 
 BASE = sys.argv[1].rstrip("/") if len(sys.argv) > 1 else "http://localhost:8000"
 
 checks: list[str] = []
+
+# 交错更正用的若干个"彼此可区分、在当前三笔链条上都自洽"的第 1 笔更正值
+# （它们推出的最终可能角相同，但回包里的记录三元组不同，可用来识别回包串号）。
+RACE_CORRECTIONS = [
+    {"heading": 170, "delta_min": 90, "delta_max": 130},
+    {"heading": 160, "delta_min": 100, "delta_max": 130},
+    {"heading": 165, "delta_min": 95, "delta_max": 125},
+    {"heading": 175, "delta_min": 85, "delta_max": 135},
+]
+RACE_ROUNDS = 5
+RACE_WORKERS = len(RACE_CORRECTIONS)
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -115,6 +127,54 @@ def main() -> int:
     check("最终余量 顺240/逆480",
           (s["max_clockwise"], s["max_counterclockwise"]) == (240, 480),
           f"{s['max_clockwise']}/{s['max_counterclockwise']}")
+
+    # ⑨ 交错更正同一笔：并发把第 1 笔更正成不同的自洽值，每个成功回包都必须
+    # 与该请求自己发出的更正值一致（修复前先入账的请求可能拿到后一次的结果）。
+    race_errors: list[str] = []
+    race_ok = {"n": 0}
+
+    def race_worker(idx: int, barrier: threading.Barrier) -> None:
+        payload = RACE_CORRECTIONS[idx]
+        barrier.wait()
+        code, body = call("PUT", f"/api/sessions/{sid}/records/1", payload)
+        if code != 200:
+            race_errors.append(f"worker{idx} HTTP {code}: {str(body)[:200]}")
+            return
+        r0 = body["records"][0]
+        got = (r0["heading"], r0["delta_min"], r0["delta_max"])
+        want = (payload["heading"], payload["delta_min"], payload["delta_max"])
+        if got != want:
+            race_errors.append(f"worker{idx} 回包串号 sent={want} got={got}")
+        else:
+            race_ok["n"] += 1
+
+    for _round in range(RACE_ROUNDS):
+        barrier = threading.Barrier(RACE_WORKERS)
+        threads = [
+            threading.Thread(target=race_worker, args=(i, barrier))
+            for i in range(RACE_WORKERS)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    expected_replies = RACE_ROUNDS * RACE_WORKERS
+    check(
+        f"交错更正 {expected_replies} 个回包均对应本次入账（无串号/无 5xx）",
+        not race_errors and race_ok["n"] == expected_replies,
+        "; ".join(race_errors[:3]),
+    )
+
+    code, got = call("GET", f"/api/sessions/{sid}")
+    check("交错更正后台账仍为 3 笔且整串可查",
+          code == 200 and [r["seq"] for r in got["records"]] == [1, 2, 3],
+          str(got.get("records")))
+    check("交错更正后候选累计角与余量保持一致",
+          got.get("possible_cumulative_angles") == [-420, -60, 300, 660]
+          and (got.get("max_clockwise"), got.get("max_counterclockwise")) == (240, 480),
+          f"{got.get('possible_cumulative_angles')} "
+          f"{got.get('max_clockwise')}/{got.get('max_counterclockwise')}")
 
     with urllib.request.urlopen(BASE + "/docs", timeout=10) as resp:
         docs_html = resp.read().decode()
